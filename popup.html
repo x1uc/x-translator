@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>X Bilingual Translator</title>
+  <link rel="stylesheet" href="theme.css" />
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="header">
+      <div class="title-wrap">
+        <span class="glyph">󰗊</span>
+        <h1>X 双语翻译</h1>
+      </div>
+      <label class="switch" title="总开关">
+        <input type="checkbox" id="enabledToggle" />
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <nav class="tab-bar" role="tablist">
+      <button type="button" id="tabBtnModel" class="tab-btn active" role="tab" aria-selected="true">模型设置</button>
+      <button type="button" id="tabBtnMcp" class="tab-btn" role="tab" aria-selected="false">
+        MCP Server <span id="mcpCountBadge" class="tab-badge" hidden>0</span>
+      </button>
+    </nav>
+
+    <!-- Tab 1: Model & Translation Settings -->
+    <div id="tabModel" class="tab-pane">
+      <section class="row-toggle">
+        <div>
+          <div class="label-main">滚动自动翻译推文</div>
+          <div class="label-sub">关闭后点推文右上角图标翻译</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="autoTranslateToggle" />
+          <span class="slider"></span>
+        </label>
+      </section>
+
+      <div class="separator"></div>
+
+      <section class="field">
+        <label>快捷预设</label>
+        <div class="presets" id="presets"></div>
+      </section>
+
+      <section class="field">
+        <label for="providerSelect">接口风格</label>
+        <select id="providerSelect">
+          <option value="gemini">Google Gemini</option>
+          <option value="openai">OpenAI 兼容 (DeepSeek / ChatGPT / 中转)</option>
+          <option value="anthropic">Anthropic (Claude)</option>
+        </select>
+      </section>
+
+      <section class="field">
+        <label for="endpointInput">Endpoint URL</label>
+        <input type="url" id="endpointInput" placeholder="https://generativelanguage.googleapis.com" />
+      </section>
+
+      <section class="field">
+        <label for="modelInput">模型名称</label>
+        <input type="text" id="modelInput" placeholder="gemini-3.8-flash" />
+      </section>
+
+      <section class="field">
+        <label for="apiKeyInput">API Key</label>
+        <div class="key-row">
+          <input type="password" id="apiKeyInput" placeholder="粘贴 API Key（仅存本机 Chrome）" />
+          <button type="button" id="toggleKeyBtn" class="btn btn-icon" title="显示/隐藏" aria-label="Toggle API key visibility">
+            <svg class="icon-svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter">
+              <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+          </button>
+        </div>
+      </section>
+
+      <div id="statusBar" class="status" hidden></div>
+
+      <section id="pageDiag" class="row-toggle diag-row">
+        <div id="pageDiagText" class="label-sub diag-text">检测当前页面…</div>
+        <button type="button" id="rescanBtn" class="btn btn-compact">立即翻译此页</button>
+      </section>
+
+      <div class="separator"></div>
+
+      <footer class="footer">
+        <button type="button" id="testBtn" class="btn">测试连接</button>
+        <button type="button" id="saveBtn" class="btn btn-selected">保存配置</button>
+        <button type="button" id="clearCacheBtn" class="btn btn-quiet" title="清空已缓存的译文">清缓存</button>
+      </footer>
+    </div>
+
+    <!-- Tab 2: MCP Server Client Config -->
+    <div id="tabMcp" class="tab-pane" hidden>
+      <section class="row-toggle">
+        <div>
+          <div class="label-main">启用 MCP Tools</div>
+          <div class="label-sub">在推文与单词 Detail 中显示 MCP 操作</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="mcpEnabledToggle" />
+          <span class="slider"></span>
+        </label>
+      </section>
+
+      <div id="mcpServerList" class="mcp-list"></div>
+
+      <div class="separator"></div>
+
+      <div class="label-sub mcp-form-title" id="mcpFormTitle">添加 Streamable HTTP MCP Server</div>
+
+      <section class="field">
+        <label for="mcpNameInput">名称</label>
+        <input type="text" id="mcpNameInput" placeholder="例如：生词本 / Notion / 知识库" />
+      </section>
+
+      <section class="field">
+        <label for="mcpUrlInput">Server URL（https:// 或本机 / 局域网 / Tailscale http://）</label>
+        <input type="url" id="mcpUrlInput" placeholder="http://127.0.0.1:8080/mcp" />
+      </section>
+
+      <section class="field">
+        <label for="mcpTokenInput">Bearer Token（可选）</label>
+        <div class="key-row">
+          <input type="password" id="mcpTokenInput" placeholder="留空表示无需鉴权" />
+          <button type="button" id="mcpToggleTokenBtn" class="btn btn-icon" title="显示/隐藏" aria-label="Toggle MCP token visibility">
+            <svg class="icon-svg" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter">
+              <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+          </button>
+        </div>
+      </section>
+
+      <div id="mcpStatusBar" class="status" hidden></div>
+
+      <footer class="footer">
+        <button type="button" id="mcpTestBtn" class="btn">连接拉取 Tools</button>
+        <button type="button" id="mcpSaveBtn" class="btn btn-selected">保存 Server</button>
+        <button type="button" id="mcpCancelEditBtn" class="btn btn-quiet" hidden>取消</button>
+      </footer>
+    </div>
+  </div>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

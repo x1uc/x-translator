@@ -1,0 +1,28 @@
+/* Auto-generated from active Omarchy theme (light) by sync-omarchy-theme.py */
+:root {
+  --om-mode: light;
+  --om-bg: #faf4ed;
+  --om-bg-alt: #f2e9e1;
+  --om-bg-subtle: #ede7e1;
+  --om-fg: #575279;
+  --om-fg-muted: #9893a5;
+  --om-accent: #56949f;
+  --om-urgent: #b4637a;
+  --om-green: #286983;
+  --om-yellow: #ea9d34;
+
+  --om-fill-normal: rgba(87, 82, 121, 0.04);
+  --om-fill-hover: rgba(87, 82, 121, 0.08);
+  --om-fill-selected: rgba(87, 82, 121, 0.18);
+  --om-fill-pressed: rgba(87, 82, 121, 0.22);
+  --om-fill-accent-soft: rgba(86, 148, 159, 0.14);
+  --om-fill-urgent-soft: rgba(180, 99, 122, 0.10);
+
+  --om-border-normal: rgba(87, 82, 121, 0.40);
+  --om-border-hover: rgba(87, 82, 121, 0.25);
+  --om-border-subtle: rgba(87, 82, 121, 0.18);
+  --om-border-popup: #56949f;
+
+  --om-radius: 0px;
+  --om-font-mono: "JetBrainsMono Nerd Font", "JetBrainsMono Nerd Font", monospace;
+}
