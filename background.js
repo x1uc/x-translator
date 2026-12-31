@@ -1,9 +1,11 @@
 import {
   DEFAULT_SETTINGS,
+  WORD_DETAIL_GEMINI_SCHEMA,
   buildAnthropicUrl,
   buildGeminiGenerateUrl,
   buildGeminiStreamUrl,
   buildOpenAiUrl,
+  extractGeminiTextAndMeta,
   extractJsonObject,
   extractSseDelta,
   normalizeWordDetail,
@@ -32,6 +34,17 @@ let memoryCache = null;
 let wordMemoryCache = null;
 const audioMemoryCache = new Map(); // lowerWord -> base64 mp3
 const mcpSessionCache = new Map(); // serverId -> sessionId
+const geminiCapsCache = new Map(); // endpoint::model -> { noThinkingConfig, noResponseSchema, noResponseMimeType }
+
+function getGeminiCaps(endpoint, model) {
+  const key = `${endpoint}::${model}`;
+  let caps = geminiCapsCache.get(key);
+  if (!caps) {
+    caps = { noThinkingConfig: false, noResponseSchema: false, noResponseMimeType: false };
+    geminiCapsCache.set(key, caps);
+  }
+  return caps;
+}
 
 async function getSettings() {
   const stored = await chrome.storage.local.get(SETTINGS_STORAGE_KEY);
@@ -172,34 +185,58 @@ function formatMcpContextText(ctx) {
   return parts.join("\n\n").trim();
 }
 
-async function runLlmJsonCall(settings, systemPrompt, userPrompt, maxTokens = 512) {
-  const spec = buildRequestSpec(settings, systemPrompt, userPrompt, false, maxTokens, true);
+async function runJsonObjectRequest(settings, systemPrompt, userPrompt, maxTokens, responseSchema) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    let resp = await fetch(spec.url, {
-      method: "POST",
-      headers: spec.headers,
-      body: JSON.stringify(spec.body),
-      signal: controller.signal,
-    });
-    if (!resp.ok && resp.status === 400 && settings.provider === "openai" && spec.body.response_format) {
-      const retryBody = { ...spec.body };
-      delete retryBody.response_format;
-      resp = await fetch(spec.url, {
-        method: "POST",
-        headers: spec.headers,
-        body: JSON.stringify(retryBody),
-        signal: controller.signal,
-      });
+    let currentMaxTokens = maxTokens;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const spec = buildRequestSpec(
+        settings,
+        systemPrompt,
+        userPrompt,
+        false,
+        currentMaxTokens,
+        true,
+        { responseSchema }
+      );
+      const resp = await fetchWithProviderFallback(settings, spec, controller.signal);
+      if (!resp.ok) throw new Error(await parseErrorMessage(resp));
+      const json = await parseJsonResponse(resp);
+
+      if (settings.provider === "gemini") {
+        const meta = extractGeminiTextAndMeta(json);
+        if (meta.blockReason && !meta.text) {
+          throw new Error(`Gemini 拒绝响应（${meta.blockReason}）`);
+        }
+        try {
+          return extractJsonObject(meta.text);
+        } catch (parseErr) {
+          if (meta.finishReason === "MAX_TOKENS" && attempt === 0) {
+            currentMaxTokens = Math.max(4096, currentMaxTokens * 4);
+            continue;
+          }
+          if (meta.finishReason === "MAX_TOKENS") {
+            throw new Error("Gemini 输出被截断（MAX_TOKENS），未能返回完整 JSON");
+          }
+          if (meta.finishReason && meta.finishReason !== "STOP") {
+            throw new Error(`Gemini 响应异常结束（${meta.finishReason}），未能解析 JSON`);
+          }
+          throw parseErr;
+        }
+      }
+
+      const rawText = extractNonStreamText(settings.provider, json);
+      return extractJsonObject(rawText);
     }
-    if (!resp.ok) throw new Error(await parseErrorMessage(resp));
-    const json = await resp.json();
-    const rawText = extractNonStreamText(settings.provider, json);
-    return extractJsonObject(rawText);
+    throw new Error("无法解析模型返回的 JSON 结果");
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function runLlmJsonCall(settings, systemPrompt, userPrompt, maxTokens = 1024, responseSchema = null) {
+  return runJsonObjectRequest(settings, systemPrompt, userPrompt, maxTokens, responseSchema);
 }
 
 async function runMcpToolWithAutoArgs(settings, serverId, toolName, contextPayload) {
@@ -227,7 +264,9 @@ async function runMcpToolWithAutoArgs(settings, serverId, toolName, contextPaylo
       `Tool description: ${tool.description || "(none)"}\n` +
       `JSON Schema:\n${JSON.stringify(tool.inputSchema)}\n\n` +
       `Context:\n${contextText || "(empty)"}`;
-    args = await runLlmJsonCall(settings, sysPrompt, userPrompt, 512);
+    const geminiSchema =
+      settings.provider === "gemini" ? sanitizeGeminiSchema(tool.inputSchema) : null;
+    args = await runLlmJsonCall(settings, sysPrompt, userPrompt, 1024, geminiSchema);
   }
 
   const res = await callMcpToolWithRetry(server, tool.name, args);
@@ -282,7 +321,7 @@ async function postJsonRaw(url, headers, body, timeoutMs = REQUEST_TIMEOUT_MS) {
       signal: controller.signal,
     });
     if (!resp.ok) throw new Error(await parseErrorMessage(resp));
-    return await resp.json();
+    return await parseJsonResponse(resp);
   } finally {
     clearTimeout(timer);
   }
@@ -489,7 +528,7 @@ async function runMcpAgentPrompt(settings, userInstruction, contextPayload) {
       systemInstruction: { parts: [{ text: sysPrompt }] },
       contents,
       tools,
-      generationConfig: { temperature: 0.2, maxOutputTokens: 800 },
+      generationConfig: { temperature: 0.2, maxOutputTokens: 2048 },
     });
     const parts = data?.candidates?.[0]?.content?.parts || [];
     const fnCalls = parts.filter((p) => p && p.functionCall);
@@ -575,28 +614,53 @@ function hashText(text) {
   return `${text.length.toString(36)}_${(h >>> 0).toString(36)}`;
 }
 
+function formatHttpError(status, rawText) {
+  const raw = String(rawText || "");
+  try {
+    const parsed = JSON.parse(raw);
+    const msg =
+      (parsed && parsed.error && parsed.error.message) ||
+      (typeof parsed.error === "string" ? parsed.error : "") ||
+      parsed.message ||
+      "";
+    if (msg) return `HTTP ${status}: ${String(msg).slice(0, 200)}`;
+  } catch {
+    if (raw.trim()) return `HTTP ${status}: ${raw.trim().slice(0, 200)}`;
+  }
+  return `HTTP ${status}`;
+}
+
 async function parseErrorMessage(response) {
   const status = response.status;
   try {
     const raw = await response.text();
-    try {
-      const parsed = JSON.parse(raw);
-      const msg =
-        (parsed && parsed.error && parsed.error.message) ||
-        (typeof parsed.error === "string" ? parsed.error : "") ||
-        parsed.message ||
-        "";
-      if (msg) return `HTTP ${status}: ${String(msg).slice(0, 200)}`;
-    } catch {
-      if (raw.trim()) return `HTTP ${status}: ${raw.trim().slice(0, 200)}`;
-    }
+    return formatHttpError(status, raw);
   } catch {
     // ignore
   }
   return `HTTP ${status}`;
 }
 
-function buildRequestSpec(settings, systemPrompt, userPrompt, streaming, maxTokens, expectJson = false) {
+async function parseJsonResponse(resp) {
+  const raw = await resp.text();
+  const trimmed = raw.trim();
+  if (!trimmed) throw new Error("接口返回空响应");
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    throw new Error(`接口返回的不是有效 JSON: ${trimmed.slice(0, 140)}`);
+  }
+}
+
+function buildRequestSpec(
+  settings,
+  systemPrompt,
+  userPrompt,
+  streaming,
+  maxTokens,
+  expectJson = false,
+  options = {}
+) {
   const endpoint = validateEndpoint(settings.endpoint);
   const model = String(settings.model || "").trim();
   const apiKey = String(settings.apiKey || "").trim();
@@ -612,17 +676,27 @@ function buildRequestSpec(settings, systemPrompt, userPrompt, streaming, maxToke
     const url = streaming ? buildGeminiStreamUrl(endpoint, model) : buildGeminiGenerateUrl(endpoint, model);
     const headers = { "Content-Type": "application/json" };
     if (apiKey) headers["x-goog-api-key"] = apiKey;
+    const caps = getGeminiCaps(endpoint, model);
+    const effectiveMaxTokens = options.rawMaxTokens ? maxTokens : Math.max(maxTokens, 2048);
     const generationConfig = {
       temperature: 0.2,
-      maxOutputTokens: maxTokens,
+      maxOutputTokens: effectiveMaxTokens,
     };
-    if (expectJson) generationConfig.responseMimeType = "application/json";
+    if (!caps.noThinkingConfig && !options.allowThinking) {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    }
+    if (expectJson && !caps.noResponseMimeType) {
+      generationConfig.responseMimeType = "application/json";
+      if (options.responseSchema && !caps.noResponseSchema) {
+        generationConfig.responseSchema = options.responseSchema;
+      }
+    }
     const body = {
       systemInstruction: { parts: [{ text: systemPrompt }] },
       contents: [{ role: "user", parts: [{ text: userPrompt }] }],
       generationConfig,
     };
-    return { url, headers, body };
+    return { url, headers, body, endpoint, model };
   }
 
   if (settings.provider === "anthropic") {
@@ -641,7 +715,7 @@ function buildRequestSpec(settings, systemPrompt, userPrompt, streaming, maxToke
       system: systemPrompt,
       messages: [{ role: "user", content: userPrompt }],
     };
-    return { url, headers, body };
+    return { url, headers, body, endpoint, model };
   }
 
   // OpenAI-compatible (DeepSeek, OpenAI, relays, Ollama)
@@ -659,7 +733,85 @@ function buildRequestSpec(settings, systemPrompt, userPrompt, streaming, maxToke
     ],
   };
   if (expectJson) body.response_format = { type: "json_object" };
-  return { url, headers, body };
+  return { url, headers, body, endpoint, model };
+}
+
+async function fetchWithProviderFallback(settings, spec, signal, extraHeaders = {}) {
+  const headers = { ...spec.headers, ...extraHeaders };
+  const doFetch = (bodyObj) =>
+    fetch(spec.url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(bodyObj),
+      signal,
+    });
+
+  let currentBody = spec.body;
+  let resp = await doFetch(currentBody);
+
+  // Fallback if a custom OpenAI relay rejects response_format
+  if (!resp.ok && resp.status === 400 && settings.provider === "openai" && currentBody.response_format) {
+    const retryBody = { ...currentBody };
+    delete retryBody.response_format;
+    resp = await doFetch(retryBody);
+    return resp;
+  }
+
+  // Progressive fallback if a Gemini model or relay rejects thinkingConfig / responseSchema / responseMimeType
+  if (!resp.ok && resp.status === 400 && settings.provider === "gemini" && currentBody.generationConfig) {
+    const caps = getGeminiCaps(spec.endpoint || settings.endpoint, spec.model || settings.model);
+    const pendingFlags = [];
+
+    for (let step = 0; step < 3; step++) {
+      const errRaw = await resp.text().catch(() => "");
+      if (/api.?key|permission|quota|billing|not found/i.test(errRaw)) {
+        throw new Error(formatHttpError(400, errRaw));
+      }
+
+      const genCfg = { ...currentBody.generationConfig };
+      let strippedFlag = "";
+
+      if (genCfg.thinkingConfig && /thinking/i.test(errRaw)) {
+        delete genCfg.thinkingConfig;
+        caps.noThinkingConfig = true;
+        strippedFlag = "noThinkingConfig";
+      } else if (genCfg.responseSchema && /schema/i.test(errRaw)) {
+        delete genCfg.responseSchema;
+        caps.noResponseSchema = true;
+        strippedFlag = "noResponseSchema";
+      } else if ((genCfg.responseSchema || genCfg.responseMimeType) && /mime|json/i.test(errRaw)) {
+        delete genCfg.responseSchema;
+        delete genCfg.responseMimeType;
+        caps.noResponseSchema = true;
+        caps.noResponseMimeType = true;
+        strippedFlag = "noResponseMimeType";
+      } else if (genCfg.thinkingConfig) {
+        delete genCfg.thinkingConfig;
+        strippedFlag = "noThinkingConfig";
+      } else if (genCfg.responseSchema) {
+        delete genCfg.responseSchema;
+        strippedFlag = "noResponseSchema";
+      } else if (genCfg.responseMimeType) {
+        delete genCfg.responseMimeType;
+        strippedFlag = "noResponseMimeType";
+      } else {
+        throw new Error(formatHttpError(400, errRaw));
+      }
+
+      pendingFlags.push(strippedFlag);
+      currentBody = { ...currentBody, generationConfig: genCfg };
+      resp = await doFetch(currentBody);
+      if (resp.ok) {
+        for (const flag of pendingFlags) caps[flag] = true;
+        return resp;
+      }
+      if (resp.status !== 400) {
+        return resp;
+      }
+    }
+  }
+
+  return resp;
 }
 
 function extractNonStreamText(provider, data) {
@@ -680,12 +832,7 @@ function extractNonStreamText(provider, data) {
       .trim();
   }
   if (provider === "gemini") {
-    const parts = data?.candidates?.[0]?.content?.parts || [];
-    return parts
-      .filter((p) => p && typeof p.text === "string" && !p.thought)
-      .map((p) => p.text)
-      .join("")
-      .trim();
+    return extractGeminiTextAndMeta(data).text;
   }
   return "";
 }
@@ -728,47 +875,18 @@ async function lookupWordDetail(word, context, force) {
   }
 
   const settings = await getSettings();
-  const spec = buildRequestSpec(
+  const parsed = await runJsonObjectRequest(
     settings,
     wordDetailSystemPrompt(),
     wordDetailUserPrompt(cleanWord, cleanCtx),
-    false,
-    450,
-    true
+    1024,
+    settings.provider === "gemini" ? WORD_DETAIL_GEMINI_SCHEMA : null
   );
+  const normalized = normalizeWordDetail(parsed, cleanWord);
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-  try {
-    let resp = await fetch(spec.url, {
-      method: "POST",
-      headers: spec.headers,
-      body: JSON.stringify(spec.body),
-      signal: controller.signal,
-    });
-    // Fallback if a custom OpenAI relay rejects response_format
-    if (!resp.ok && resp.status === 400 && settings.provider === "openai" && spec.body.response_format) {
-      const retryBody = { ...spec.body };
-      delete retryBody.response_format;
-      resp = await fetch(spec.url, {
-        method: "POST",
-        headers: spec.headers,
-        body: JSON.stringify(retryBody),
-        signal: controller.signal,
-      });
-    }
-    if (!resp.ok) throw new Error(await parseErrorMessage(resp));
-    const json = await resp.json();
-    const rawText = extractNonStreamText(settings.provider, json);
-    const parsed = extractJsonObject(rawText);
-    const normalized = normalizeWordDetail(parsed, cleanWord);
-
-    cache[cacheKey] = { data: normalized, ts: Date.now() };
-    scheduleWordCachePersist();
-    return { ok: true, cached: false, data: normalized };
-  } finally {
-    clearTimeout(timer);
-  }
+  cache[cacheKey] = { data: normalized, ts: Date.now() };
+  scheduleWordCachePersist();
+  return { ok: true, cached: false, data: normalized };
 }
 
 function arrayBufferToBase64(buf) {
@@ -862,7 +980,7 @@ async function streamTranslation(settings, text, onDelta, signal) {
     translationSystemPrompt(),
     translationUserPrompt(text),
     true,
-    1024
+    2048
   );
 
   const controller = new AbortController();
@@ -871,19 +989,40 @@ async function streamTranslation(settings, text, onDelta, signal) {
   if (signal) signal.addEventListener("abort", onAbort, { once: true });
 
   try {
-    const resp = await fetch(spec.url, {
-      method: "POST",
-      headers: {
-        ...spec.headers,
-        Accept: "text/event-stream",
-      },
-      body: JSON.stringify(spec.body),
-      signal: controller.signal,
+    const resp = await fetchWithProviderFallback(settings, spec, controller.signal, {
+      Accept: "text/event-stream",
     });
 
     if (!resp.ok) {
       throw new Error(await parseErrorMessage(resp));
     }
+
+    // Handle relays/endpoints that return application/json instead of SSE
+    const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+    if (contentType.includes("application/json")) {
+      const json = await parseJsonResponse(resp);
+      if (settings.provider === "gemini") {
+        const meta = extractGeminiTextAndMeta(json);
+        if (meta.blockReason && !meta.text) {
+          throw new Error(`Gemini 拒绝响应（${meta.blockReason}）`);
+        }
+        if (meta.text) {
+          const clipped = meta.text.slice(0, 4000);
+          onDelta(clipped);
+          return clipped;
+        }
+        if (meta.finishReason && meta.finishReason !== "STOP") {
+          throw new Error(`Gemini 返回空译文（${meta.finishReason}）`);
+        }
+        throw new Error("模型返回空译文");
+      }
+      const nonStreamText = extractNonStreamText(settings.provider, json);
+      if (!nonStreamText) throw new Error("模型返回空译文");
+      const clipped = nonStreamText.slice(0, 4000);
+      onDelta(clipped);
+      return clipped;
+    }
+
     if (!resp.body) {
       throw new Error("响应流不可用");
     }
@@ -891,41 +1030,97 @@ async function streamTranslation(settings, text, onDelta, signal) {
     const reader = resp.body.getReader();
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
+    let sseDataLines = [];
     let full = "";
+    let hitLimit = false;
+    let lastFinishReason = "";
+    let lastBlockReason = "";
+
+    const handleParsedChunk = (parsed) => {
+      if (settings.provider === "gemini" && parsed && typeof parsed === "object") {
+        if (parsed.promptFeedback && parsed.promptFeedback.blockReason && !lastBlockReason) {
+          lastBlockReason = String(parsed.promptFeedback.blockReason);
+        }
+        const fr = parsed.candidates && parsed.candidates[0] && parsed.candidates[0].finishReason;
+        if (fr) lastFinishReason = String(fr);
+      }
+      const delta = extractSseDelta(settings.provider, parsed);
+      if (delta) {
+        full += delta;
+        if (full.length > 4000) {
+          full = full.slice(0, 4000);
+          onDelta(delta);
+          hitLimit = true;
+          return;
+        }
+        onDelta(delta);
+      }
+    };
+
+    const flushSseEvent = () => {
+      if (sseDataLines.length === 0) return;
+      const payload = sseDataLines.join("\n").trim();
+      sseDataLines = [];
+      if (!payload || payload === "[DONE]") return;
+      try {
+        handleParsedChunk(JSON.parse(payload));
+      } catch {
+        // ignore malformed SSE chunk
+      }
+    };
+
+    const processLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line) {
+        flushSseEvent();
+        return;
+      }
+      if (!line.startsWith("data:")) return;
+      const payload = line.slice(5).trim();
+      if (!payload || payload === "[DONE]") return;
+      if (sseDataLines.length === 0) {
+        try {
+          handleParsedChunk(JSON.parse(payload));
+          return;
+        } catch {
+          // Might be a multi-line SSE JSON payload; accumulate until blank line
+        }
+      }
+      sseDataLines.push(payload);
+    };
 
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer) {
+          for (const rawLine of buffer.split(/\r?\n/)) {
+            processLine(rawLine);
+            if (hitLimit) break;
+          }
+        }
+        flushSseEvent();
+        break;
+      }
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() || "";
 
       for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line || !line.startsWith("data:")) continue;
-        const payload = line.slice(5).trim();
-        if (!payload || payload === "[DONE]") continue;
-        let parsed;
-        try {
-          parsed = JSON.parse(payload);
-        } catch {
-          continue;
-        }
-        const delta = extractSseDelta(settings.provider, parsed);
-        if (delta) {
-          full += delta;
-          if (full.length > 4000) {
-            full = full.slice(0, 4000);
-            onDelta(delta);
-            break;
-          }
-          onDelta(delta);
-        }
+        processLine(rawLine);
+        if (hitLimit) break;
       }
+      if (hitLimit) break;
     }
 
     const finalResult = full.trim();
-    if (!finalResult) throw new Error("模型返回空译文");
+    if (!finalResult) {
+      if (lastBlockReason) throw new Error(`Gemini 拒绝响应（${lastBlockReason}）`);
+      if (lastFinishReason && lastFinishReason !== "STOP") {
+        throw new Error(`Gemini 返回空译文（${lastFinishReason}）`);
+      }
+      throw new Error("模型返回空译文");
+    }
     return finalResult;
   } finally {
     clearTimeout(timer);
@@ -937,17 +1132,14 @@ async function testConnection(overrideSettings) {
   const started = Date.now();
   const current = await getSettings();
   const merged = { ...current, ...(overrideSettings || {}) };
-  const spec = buildRequestSpec(merged, "Reply with OK.", "Ping", false, 16);
+  const spec = buildRequestSpec(merged, "Reply with OK.", "Ping", false, 128, false, {
+    rawMaxTokens: true,
+  });
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
   try {
-    const resp = await fetch(spec.url, {
-      method: "POST",
-      headers: spec.headers,
-      body: JSON.stringify(spec.body),
-      signal: controller.signal,
-    });
+    const resp = await fetchWithProviderFallback(merged, spec, controller.signal);
     if (!resp.ok) {
       throw new Error(await parseErrorMessage(resp));
     }

@@ -126,7 +126,8 @@ export function buildAnthropicUrl(endpoint) {
 
 export function buildGeminiStreamUrl(endpoint, model) {
   const clean = endpoint.replace(/\/+$/, "");
-  const safeModel = encodeURIComponent(model);
+  const cleanModel = String(model || "").trim().replace(/^models\//i, "");
+  const safeModel = encodeURIComponent(cleanModel);
   let base;
   if (clean.endsWith(":streamGenerateContent")) {
     base = clean;
@@ -145,11 +146,56 @@ export function buildGeminiStreamUrl(endpoint, model) {
 
 export function buildGeminiGenerateUrl(endpoint, model) {
   const clean = endpoint.replace(/\/+$/, "");
-  const safeModel = encodeURIComponent(model);
+  const cleanModel = String(model || "").trim().replace(/^models\//i, "");
+  const safeModel = encodeURIComponent(cleanModel);
   if (clean.endsWith(":generateContent")) return clean;
+  if (clean.endsWith(":streamGenerateContent")) {
+    return clean.replace(/:streamGenerateContent$/, ":generateContent");
+  }
   if (clean.includes("/models/")) return `${clean}:generateContent`;
   if (/\/v1(beta)?$/i.test(clean)) return `${clean}/models/${safeModel}:generateContent`;
   return `${clean}/v1beta/models/${safeModel}:generateContent`;
+}
+
+export function extractGeminiTextAndMeta(data) {
+  const chunks = Array.isArray(data) ? data : [data];
+  const textParts = [];
+  let finishReason = "";
+  let blockReason = "";
+  let hasThought = false;
+
+  for (const chunk of chunks) {
+    if (!chunk || typeof chunk !== "object") continue;
+    if (chunk.promptFeedback && chunk.promptFeedback.blockReason && !blockReason) {
+      blockReason = String(chunk.promptFeedback.blockReason);
+    }
+    const candidate = Array.isArray(chunk.candidates) ? chunk.candidates[0] : null;
+    if (!candidate || typeof candidate !== "object") continue;
+    if (candidate.finishReason) {
+      finishReason = String(candidate.finishReason);
+    }
+    const parts =
+      candidate.content && Array.isArray(candidate.content.parts)
+        ? candidate.content.parts
+        : [];
+    for (const p of parts) {
+      if (!p || typeof p !== "object") continue;
+      if (p.thought) {
+        hasThought = true;
+        continue;
+      }
+      if (typeof p.text === "string" && p.text) {
+        textParts.push(p.text);
+      }
+    }
+  }
+
+  return {
+    text: textParts.join("").trim(),
+    finishReason,
+    blockReason,
+    hasThought,
+  };
 }
 
 export function extractTweetIdFromHref(href) {
@@ -338,41 +384,136 @@ export function wordDetailUserPrompt(word, context) {
   return `Look up the dictionary detail for the word inside <term>:\n<term>${safeWord}</term>`;
 }
 
+export const WORD_DETAIL_GEMINI_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    word: { type: "STRING" },
+    phonetic_us: { type: "STRING" },
+    context_meaning: { type: "STRING" },
+    definitions: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          pos: { type: "STRING" },
+          meaning: { type: "STRING" },
+        },
+        required: ["pos", "meaning"],
+      },
+    },
+    forms: { type: "STRING" },
+  },
+  required: ["word", "phonetic_us", "context_meaning", "definitions", "forms"],
+};
+
+function repairCommonJsonIssues(src) {
+  // Escape unescaped control characters inside JSON string literals,
+  // then strip trailing commas before } or ].
+  let out = "";
+  let inStr = false;
+  let escaped = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inStr) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+      } else if (ch === "\\") {
+        out += ch;
+        escaped = true;
+      } else if (ch === '"') {
+        out += ch;
+        inStr = false;
+      } else if (ch === "\n") {
+        out += "\\n";
+      } else if (ch === "\r") {
+        out += "\\r";
+      } else if (ch === "\t") {
+        out += "\\t";
+      } else {
+        out += ch;
+      }
+    } else {
+      if (ch === '"') inStr = true;
+      out += ch;
+    }
+  }
+  return out.replace(/,\s*([}\]])/g, "$1");
+}
+
+function tryParseJsonObject(text) {
+  const attempts = [text, repairCommonJsonIssues(text)];
+  for (const candidate of attempts) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+      if (
+        Array.isArray(parsed) &&
+        parsed.length === 1 &&
+        parsed[0] &&
+        typeof parsed[0] === "object" &&
+        !Array.isArray(parsed[0])
+      ) {
+        return parsed[0];
+      }
+    } catch {
+      // try next repair
+    }
+  }
+  return null;
+}
+
 export function extractJsonObject(raw) {
   let cleaned = String(raw || "").trim();
+  const fenced = /```(?:json)?\s*([\s\S]*?)\s*```/i.exec(cleaned);
+  if (fenced && fenced[1]) {
+    const fromFence = tryParseJsonObject(fenced[1].trim());
+    if (fromFence) return fromFence;
+  }
   if (cleaned.startsWith("```")) {
     cleaned = cleaned.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
   }
-  try {
-    const parsed = JSON.parse(cleaned);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
-  } catch {
-    // scan for balanced JSON object
-  }
-  const start = cleaned.indexOf("{");
-  if (start === -1) throw new Error("词典返回格式不是有效 JSON");
-  let depth = 0;
-  let inStr = false;
-  let escaped = false;
-  for (let i = start; i < cleaned.length; i++) {
-    const ch = cleaned[i];
-    if (inStr) {
-      if (escaped) escaped = false;
-      else if (ch === "\\") escaped = true;
-      else if (ch === '"') inStr = false;
-    } else {
-      if (ch === '"') inStr = true;
-      else if (ch === "{") depth++;
-      else if (ch === "}") {
-        depth--;
-        if (depth === 0) {
-          const parsed = JSON.parse(cleaned.slice(start, i + 1));
-          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
-          break;
+  const direct = tryParseJsonObject(cleaned);
+  if (direct) return direct;
+
+  let searchFrom = 0;
+  let foundOpeningBrace = false;
+  while (searchFrom < cleaned.length) {
+    const start = cleaned.indexOf("{", searchFrom);
+    if (start === -1) break;
+    foundOpeningBrace = true;
+    let depth = 0;
+    let inStr = false;
+    let escaped = false;
+    let matchedEnd = -1;
+    for (let i = start; i < cleaned.length; i++) {
+      const ch = cleaned[i];
+      if (inStr) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inStr = false;
+      } else {
+        if (ch === '"') inStr = true;
+        else if (ch === "{") depth++;
+        else if (ch === "}") {
+          depth--;
+          if (depth === 0) {
+            matchedEnd = i;
+            break;
+          }
         }
       }
     }
+    if (matchedEnd !== -1) {
+      const candidate = tryParseJsonObject(cleaned.slice(start, matchedEnd + 1));
+      if (candidate) return candidate;
+      searchFrom = start + 1;
+    } else {
+      break;
+    }
   }
+
+  if (!foundOpeningBrace) throw new Error("词典返回格式不是有效 JSON");
   throw new Error("无法解析词典 JSON 结果");
 }
 
